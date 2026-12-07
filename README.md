@@ -121,6 +121,29 @@ backfill large. Completed packages are skipped on subsequent runs; failures are
 retried. Directory listings are revisited so a package published later can be
 discovered. Windows does not share Linux's version-completion flags.
 
+### Package verification
+
+Hashgen only hashes a Windows package if it matches the release's
+`sha256sums-signed-build.txt`. The checksum list must have a valid signature by
+the Tor Browser Developers signing key
+(`EF6E286DDA85EA2A4BA7DE684E2C6E8793298290`), checked with `gpgv` against
+[`tor-browser-developers.gpg`](tor-browser-developers.gpg). That keyring is the
+key from keys.openpgp.org, including expired signing subkeys that signed older
+releases. The key Tor publishes by WKD contains only the current subkey.
+
+This keeps a corrupted or tampered package from putting unrelated hashes on the
+deny list. If a download does not match, it is downloaded again:
+
+- **The same wrong bytes twice:** Tor's archive serves a bad copy. The package
+  is recorded under `rejected` in `versions.json`, with both hashes, and skipped
+  on later runs. This is not an error. Some 2019 `9.0a1` installers are like
+  this.
+- **Different bytes each time:** a download problem. The run reports an error
+  and retries next time.
+- **Missing or invalid signature, or a package not in the list:** an error.
+
+To try a rejected package again, remove its entry from `rejected`.
+
 ### Output files
 
 All new files live under `/data/windows/`:
@@ -132,7 +155,7 @@ All new files live under `/data/windows/`:
 | `applocker-exe.xml` | Standalone executable blocklist, with no DLL collection |
 | `applocker-dll.xml` | Standalone DLL blocklist, with no executable collection |
 | `applocker-exe-dll.xml` | Combined executable and DLL blocklist |
-| `status.json` | Completed-package and unique-file counts, errors, batch-limit status, and output checksums |
+| `status.json` | Completed and rejected package counts, unique-file counts, errors, batch-limit status, and output checksums |
 
 The server **always hashes EXEs and DLLs** for Windows. The future client can
 choose executable-only enforcement without repeating downloads or hashing to
@@ -189,8 +212,9 @@ third-party proxy software.
 ### Standalone use and local package testing
 
 Linux standalone use still needs only the Python standard library. Windows
-processing additionally needs Python 3.12+, the pinned dependencies, and 7-Zip
-(`7zz` or `7z`) for self-extracting executable packages:
+processing additionally needs Python 3.12+, the pinned dependencies, 7-Zip
+(`7zz` or `7z`) for self-extracting executable packages, and `gpgv` to verify
+Tor's signed checksums:
 
 ```bash
 python3 -m pip install -r requirements-windows.txt
@@ -214,7 +238,8 @@ python3 -m unittest discover -s tests -v
 
 The offline tests cover legacy Linux commands/state, Windows inventory and
 hashing, separate XML collections, stable rules, batching/retries, extraction
-path safety, and publication failures. The CI Windows job runs
+path safety, publication failures, and package verification (real Tor checksum
+lists and signatures from two signing subkeys are in `tests/fixtures/`). The CI Windows job runs
 `tests/verify_applocker.ps1` in Windows PowerShell: it compares generated hashes
 against native AppLocker for signed/unsigned x86/x64 EXEs and DLLs, and evaluates
 the policies with `Test-AppLockerPolicy`. It also downloads fixed-version

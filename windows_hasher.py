@@ -7,6 +7,7 @@ extracted as data; no downloaded executable is launched.
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import stat
@@ -32,10 +33,25 @@ POLICY_FILES = {
     "applocker-dll.xml": ("Dll",),
     "applocker-exe-dll.xml": ("Exe", "Dll"),
 }
+# Packages are only hashed if they match the release's checksum list, signed by
+# "Tor Browser Developers (signing key) <torbrowser@torproject.org>". The bundled
+# keyring keeps the key's expired signing subkeys, which signed older releases.
+CHECKSUMS = "sha256sums-signed-build.txt"
+SIGNING_KEY = Path(__file__).resolve().with_name("tor-browser-developers.gpg")
+SIGNING_FINGERPRINT = "EF6E286DDA85EA2A4BA7DE684E2C6E8793298290"
 
 
 class WindowsError(Exception):
     """A failed operation that must not be recorded as complete."""
+
+
+class RejectedPackage(WindowsError):
+    """The archive serves a package that does not match Tor's signed checksum."""
+
+    def __init__(self, message, expected, served):
+        super().__init__(message)
+        self.expected = expected
+        self.served = served
 
 
 def now():
@@ -49,6 +65,65 @@ def listing(url):
     parser = DirListingParser()
     parser.feed(html)
     return parser.links
+
+
+def fetch(url):
+    with urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=60) as response:
+        return response.read()
+
+
+def verify_signature(data, signature):
+    """Raise unless `signature` is a valid signature of `data` by SIGNING_FINGERPRINT."""
+    gpgv = shutil.which("gpgv")
+    if not gpgv:
+        raise WindowsError("gpgv is required to verify Tor's signed checksums")
+    with tempfile.TemporaryDirectory(prefix="tor-gpg-") as temporary:
+        root = Path(temporary)
+        (root / "data").write_bytes(data)
+        (root / "data.asc").write_bytes(signature)
+        result = subprocess.run([gpgv, "--status-fd", "1", "--keyring", str(SIGNING_KEY),
+                                 str(root / "data.asc"), str(root / "data")],
+                                capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "GNUPGHOME": temporary})
+    # VALIDSIG's last field is the primary key fingerprint, whichever subkey signed.
+    signers = [line.split()[-1] for line in result.stdout.splitlines()
+               if line.startswith("[GNUPG:] VALIDSIG ")]
+    if result.returncode or SIGNING_FINGERPRINT not in signers:
+        raise WindowsError(f"Checksum signature not valid: {result.stderr.strip() or 'no trusted signature'}")
+
+
+@lru_cache(maxsize=4)
+def signed_checksums(version):
+    """Return {filename: sha256} from a release's signature-verified checksum list."""
+    url = f"{ARCHIVE_BASE}/{version}/{CHECKSUMS}"
+    data = fetch(url)
+    verify_signature(data, fetch(url + ".asc"))
+    checksums = {}
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})\s+\*?(\S+)", line.strip())
+        if match:
+            checksums[match.group(2)] = match.group(1)
+    return checksums
+
+
+def download_verified(artifact, archive):
+    """Download a package and check it against the signed checksum list."""
+    expected = signed_checksums(artifact["version"]).get(artifact["filename"])
+    if expected is None:
+        raise WindowsError(f"Not listed in {CHECKSUMS}: {artifact['id']}")
+    served = []
+    # One bad download looks the same as a bad file on the server. Only the same
+    # wrong bytes twice count as the archive's copy being wrong.
+    for _ in range(2):
+        if not download_file(artifact["url"], archive):
+            raise WindowsError(f"Download failed: {artifact['id']}")
+        actual = sha256_file(archive)
+        if actual == expected:
+            return
+        served.append(actual)
+    if served[0] != served[1]:
+        raise WindowsError(f"Download did not match {CHECKSUMS} and changed between attempts: {artifact['id']}")
+    raise RejectedPackage(f"Archive copy does not match {CHECKSUMS}", expected, served[0])
 
 
 def identify_package(name):
@@ -217,8 +292,8 @@ def process_artifact(artifact, local_archive=None):
     with tempfile.TemporaryDirectory(prefix="tor-windows-") as temporary:
         root = Path(temporary)
         archive = local_archive or root / artifact["filename"]
-        if local_archive is None and not download_file(artifact["url"], archive):
-            raise WindowsError(f"Download failed: {artifact['id']}")
+        if local_archive is None:
+            download_verified(artifact, archive)
         extracted = root / "extracted"
         extracted.mkdir()
         extract_package(archive, extracted)
@@ -252,6 +327,14 @@ def validate_state(state):
                     or any(not re.fullmatch(r"[0-9a-f]{64}", record.get(field, ""))
                            for field in ("sha256", "applocker_sha256"))):
                 raise WindowsError(f"Invalid Windows file record: {identity}")
+    rejected = state.get("rejected", {})
+    if not isinstance(rejected, dict):
+        raise WindowsError("Invalid rejected Windows artifacts")
+    for identity, entry in rejected.items():
+        if (entry.get("id") != identity
+                or any(not re.fullmatch(r"[0-9a-f]{64}", entry.get(field, ""))
+                       for field in ("expected_sha256", "served_sha256"))):
+            raise WindowsError(f"Invalid rejected Windows artifact record: {identity}")
 
 
 def atomic_write(path, content):
@@ -326,6 +409,7 @@ def publish(directory, state, errors, attempted, limit_reached):
         ET.fromstring(outputs[filename])
     status = {"schema_version": SCHEMA_VERSION, "generated_at": generated,
               "artifacts_completed": len(state["artifacts"]), "artifacts_attempted": attempted,
+              "artifacts_rejected": len(state.get("rejected", {})),
               "unique_executables": sum(e["collection"] == "Exe" for e in entries),
               "unique_dlls": sum(e["collection"] == "Dll" for e in entries),
               "errors": errors, "limit_reached": limit_reached,
@@ -361,7 +445,8 @@ def run_windows(data_dir, command, limit=None, archive=None, version=None, bundl
                 errors.append(artifact["discovery_error"])
                 log.error("Discovery failed: %s", artifact["discovery_error"])
                 continue
-            if command != "test" and artifact["id"] in state["artifacts"]:
+            if command != "test" and (artifact["id"] in state["artifacts"]
+                                      or artifact["id"] in state.get("rejected", {})):
                 continue
             if limit is not None and attempted >= limit:
                 limit_reached = True
@@ -371,12 +456,23 @@ def run_windows(data_dir, command, limit=None, archive=None, version=None, bundl
                 record = process_artifact(artifact, archive)
                 # Validate before replacing state; an unsuccessful test rerun
                 # also leaves the previous completed record intact.
-                candidate = {"schema_version": SCHEMA_VERSION,
-                             "artifacts": {**state["artifacts"], artifact["id"]: record}}
+                candidate = {**state, "artifacts": {**state["artifacts"], artifact["id"]: record}}
                 validate_state(candidate)
                 atomic_write(state_path, json_text(candidate))
                 state = candidate
                 log.info("Processed Windows %s: %d PE files", artifact["id"], len(record["files"]))
+            except RejectedPackage as exc:
+                # Not an error: Tor's archive serves a bad copy, which will not change
+                # by retrying. Recorded so it is skipped from now on.
+                entry = {"id": artifact["id"], "url": artifact["url"], "version": artifact["version"],
+                         "reason": str(exc), "expected_sha256": exc.expected,
+                         "served_sha256": exc.served, "rejected_at": now()}
+                candidate = {**state, "rejected": {**state.get("rejected", {}), artifact["id"]: entry}}
+                validate_state(candidate)
+                atomic_write(state_path, json_text(candidate))
+                state = candidate
+                log.warning("Windows artifact rejected: %s: %s (served sha256 %s, signed sha256 %s)",
+                            artifact["id"], exc, exc.served, exc.expected)
             except Exception as exc:
                 errors.append(f"{artifact['id']}: {exc}")
                 log.error("Windows artifact failed: %s", errors[-1])

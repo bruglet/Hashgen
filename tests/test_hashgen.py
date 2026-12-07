@@ -18,6 +18,7 @@ import hasher
 import windows_hasher as windows
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 def pe_bytes(dll=False, bits=32, certificate=False):
@@ -61,6 +62,8 @@ class HashgenTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.data = self.root / "data"
         self.data.mkdir()
+        windows.signed_checksums.cache_clear()
+        self.addCleanup(windows.signed_checksums.cache_clear)
 
     def artifact(self, identity="16.0a4/tor-expert-bundle-windows-x86_64-16.0a4.tar.gz"):
         return {"id": identity, "filename": identity.split("/")[-1], "url": "https://example.invalid/" + identity,
@@ -270,6 +273,79 @@ class HashgenTests(unittest.TestCase):
         with self.assertRaises(windows.WindowsError):
             windows.publish(directory, {"schema_version": 1, "artifacts": {}}, [], 0, False)
         self.assertEqual(policy.read_text(), "previous policy")
+
+    def signed_release(self, version):
+        """Serve a real Tor checksum list and signature from tests/fixtures."""
+        name = f"sha256sums-signed-build-{version}.txt"
+        files = {f"{windows.ARCHIVE_BASE}/{version}/{windows.CHECKSUMS}": (FIXTURES / name).read_bytes(),
+                 f"{windows.ARCHIVE_BASE}/{version}/{windows.CHECKSUMS}.asc": (FIXTURES / (name + ".asc")).read_bytes()}
+        return patch.object(windows, "fetch", side_effect=lambda url: files[url])
+
+    def serve_downloads(self, *bodies):
+        """Patch downloads to write each body in turn; returns the patch."""
+        queue = list(bodies)
+        def download(url, destination):
+            Path(destination).write_bytes(queue.pop(0))
+            return True
+        return patch.object(windows, "download_file", side_effect=download)
+
+    def test_bundled_key_verifies_old_and_new_tor_signatures(self):
+        # 13.0 and 16.0.3 were signed by different subkeys of the pinned key.
+        for version, listed in (("16.0.3", "tor-browser-windows-x86_64-portable-16.0.3.exe"),
+                                ("13.0", "tor-browser-windows-x86_64-portable-13.0.exe")):
+            with self.subTest(version=version), self.signed_release(version):
+                checksums = windows.signed_checksums(version)
+                self.assertRegex(checksums[listed], r"^[0-9a-f]{64}$")
+
+    def test_tampered_or_untrusted_checksums_are_refused(self):
+        data = (FIXTURES / "sha256sums-signed-build-16.0.3.txt").read_bytes()
+        signature = (FIXTURES / "sha256sums-signed-build-16.0.3.txt.asc").read_bytes()
+        windows.verify_signature(data, signature)
+        with self.assertRaisesRegex(windows.WindowsError, "signature not valid"):
+            windows.verify_signature(data.replace(b"0", b"1", 1), signature)
+        with patch.object(windows, "SIGNING_FINGERPRINT", "0" * 40), \
+                self.assertRaisesRegex(windows.WindowsError, "signature not valid"):
+            windows.verify_signature(data, signature)
+
+    def test_download_must_match_signed_checksum(self):
+        good = b"official package"
+        artifact = self.artifact("16.0a4/package.exe")
+        checksums = {"package.exe": hashlib.sha256(good).hexdigest()}
+        archive = self.root / "package.exe"
+        with patch.object(windows, "signed_checksums", return_value=checksums):
+            # A corrupted first download is retried.
+            with self.serve_downloads(b"truncated", good):
+                windows.download_verified(artifact, archive)
+            # The same wrong bytes twice: the archive's copy is bad.
+            with self.serve_downloads(b"bad copy", b"bad copy"), \
+                    self.assertRaises(windows.RejectedPackage) as rejected:
+                windows.download_verified(artifact, archive)
+            self.assertEqual(rejected.exception.served, hashlib.sha256(b"bad copy").hexdigest())
+            # Different wrong bytes each time is a download problem, not a rejection.
+            with self.serve_downloads(b"one", b"two"), self.assertRaises(windows.WindowsError) as failed:
+                windows.download_verified(artifact, archive)
+            self.assertNotIsInstance(failed.exception, windows.RejectedPackage)
+        with patch.object(windows, "signed_checksums", return_value={}), \
+                self.assertRaisesRegex(windows.WindowsError, "Not listed"):
+            windows.download_verified(artifact, archive)
+
+    def test_rejected_package_is_recorded_skipped_and_not_an_error(self):
+        directory = self.data / "windows"
+        directory.mkdir()
+        state = {"schema_version": 1, "artifacts": {"one": self.completed()}}
+        (directory / "versions.json").write_text(json.dumps(state))
+        bad = self.artifact("9.0a1/bad.exe")
+        rejection = windows.RejectedPackage("Archive copy does not match", "a" * 64, "b" * 64)
+        with patch.object(windows, "discover_artifacts", side_effect=lambda: iter([bad])), \
+                patch.object(windows, "process_artifact", side_effect=rejection) as processing:
+            self.assertTrue(windows.run_windows(self.data, "update"))
+            self.assertTrue(windows.run_windows(self.data, "update"))
+        processing.assert_called_once()
+        saved = json.loads((directory / "versions.json").read_text())
+        self.assertEqual(saved["artifacts"], state["artifacts"])
+        self.assertEqual(saved["rejected"][bad["id"]]["served_sha256"], "b" * 64)
+        status = json.loads((directory / "status.json").read_text())
+        self.assertEqual((status["artifacts_rejected"], status["errors"]), (1, []))
 
     def test_all_finishes_linux_before_windows_failure(self):
         arguments = ["hasher.py", "update", "--platform", "all", "--data-dir", str(self.data)]
