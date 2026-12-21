@@ -1,3 +1,6 @@
 __pycache__/
 *.py[cod]
 .venv/
+# Manifest signing keys must never be committed
+*.key
+*.pem

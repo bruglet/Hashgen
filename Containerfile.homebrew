@@ -1,0 +1,24 @@
+# Homebrew peer: installs Tor formulae with brew and hashes the installed files.
+# It writes only <data>/homebrew/ and never receives the manifest signing key.
+FROM docker.io/homebrew/brew:latest
+
+USER root
+RUN --mount=type=secret,id=proxy_ca \
+    if [ -f /run/secrets/proxy_ca ]; then \
+        cp /run/secrets/proxy_ca /usr/local/share/ca-certificates/proxy_ca.crt && update-ca-certificates; \
+    fi; \
+    # Only Ubuntu's own sources: the base image's third-party apt sources (GitHub CLI)
+    # are not needed here and can break `apt-get update` when their keys rotate.
+    rm -f /etc/apt/sources.list.d/*; \
+    apt-get update && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/* /usr/local/share/ca-certificates/proxy_ca.crt \
+    && update-ca-certificates --fresh >/dev/null
+
+WORKDIR /app
+COPY --chmod=644 hasher.py packages_hasher.py manifest_v2.py homebrew_hasher.py ./
+
+VOLUME /data
+
+# Runs as root so it can write the shared /data volume; brew runs as linuxbrew.
+ENTRYPOINT ["python3", "/app/homebrew_hasher.py"]
+CMD ["--data-dir", "/data"]

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """
-Tor Browser Hasher for fapolicyd
+Tor Browser Hasher for fapolicyd and the Hashgen v2 BPF LSM client
 
 Downloads Tor Browser archives, hashes all ELF binaries, and generates
-a deduplicated fapolicyd deny-rules manifest.
+a deduplicated fapolicyd deny-rules manifest (manifest.rules) and a signed
+`<kind> <size> <sha256>` manifest (manifest-v2.txt, see manifest_v2.py).
 
 Usage:
     python3 hasher.py update   [--data-dir /data]   # Process new versions only
     python3 hasher.py backfill [--data-dir /data]   # Process ALL historical versions
+    python3 hasher.py backfill-sizes [--data-dir /data]  # Record sizes for old versions
     python3 hasher.py test     --archive FILE --version VER [--data-dir /data]
+    python3 hasher.py publish-v2 [--data-dir /data]     # Rebuild manifest-v2 only
+    python3 hasher.py verify-v2 --manifest F --signature F --public-key F
 """
 
 import argparse
@@ -213,10 +217,11 @@ def sha256_file(filepath: Path) -> str:
     return h.hexdigest()
 
 
-def hash_elf_files(extract_dir: Path) -> dict[str, str]:
+def hash_elf_files(extract_dir: Path, sizes: dict | None = None) -> dict[str, str]:
     """Walk the extracted directory and hash all ELF files.
 
-    Returns a dict of {relative_path: sha256_hash}.
+    Returns a dict of {relative_path: sha256_hash}. If `sizes` is given, it
+    receives {relative_path: size_in_bytes} for the same files.
     """
     hashes = {}
     for root, _dirs, files in os.walk(extract_dir):
@@ -228,6 +233,8 @@ def hash_elf_files(extract_dir: Path) -> dict[str, str]:
                 rel = filepath.relative_to(extract_dir)
                 digest = sha256_file(filepath)
                 hashes[str(rel)] = digest
+                if sizes is not None:
+                    sizes[str(rel)] = filepath.stat().st_size
                 log.debug("  %s -> %s", rel, digest[:16])
     log.info("Hashed %d ELF files", len(hashes))
     return hashes
@@ -255,12 +262,17 @@ def save_versions(data_dir: Path, versions: dict):
 
 
 def record_version(data_dir: Path, versions: dict, version: str,
-                   channel: str, hashes: dict[str, str]):
-    """Record a processed version into the tracking data."""
+                   channel: str, hashes: dict[str, str], sizes: dict[str, int] | None = None):
+    """Record a processed version into the tracking data.
+
+    `sizes` maps the same relative paths as `hashes` to file sizes in bytes;
+    the v2 manifest needs both. `hashes` keeps its v1 shape for old readers.
+    """
     versions[version] = {
         "channel": channel,
         "processed_at": datetime.now(timezone.utc).isoformat(),
         "hashes": hashes,
+        "sizes": sizes if sizes is not None else {},
     }
     save_versions(data_dir, versions)
 
@@ -330,13 +342,14 @@ def process_version(version: str, channel: str, data_dir: Path,
             return False
 
         # Hash all ELF files
-        hashes = hash_elf_files(extract_dir)
+        sizes: dict[str, int] = {}
+        hashes = hash_elf_files(extract_dir, sizes)
         if not hashes:
             log.warning("No ELF files found in %s", version)
             return False
 
         # Record
-        record_version(data_dir, versions, version, channel, hashes)
+        record_version(data_dir, versions, version, channel, hashes, sizes)
         log.info("Processed %s: %d ELF files hashed", version, len(hashes))
         return True
 
@@ -413,6 +426,83 @@ def cmd_test(archive: str, version: str, data_dir: Path):
     generate_manifest(data_dir, versions)
 
 
+def needs_sizes(vdata: dict) -> bool:
+    return any(path not in vdata.get("sizes", {}) for path in vdata.get("hashes", {}))
+
+
+def archive_sizes(archive_path: Path) -> dict[str, int]:
+    """Map the SHA-256 of each ELF file in a Tor Browser archive to its size.
+
+    Reads the archive as a stream: nothing is extracted to disk.
+    """
+    from packages_hasher import elf_files
+    return {f["sha256"]: f["size"] for f in elf_files(archive_path, "tar")}
+
+
+def cmd_backfill_sizes(data_dir: Path, limit: int | None = None) -> bool:
+    """Record file sizes for Linux versions processed before v2.
+
+    A size comes from another record of the same hash if there is one (also
+    from standalone packages); otherwise the archive is downloaded once and
+    read. Every recorded hash must be found again, which also checks that the
+    archive is the one hashed originally. Resumable: saved after each version.
+    """
+    from manifest_v2 import known_sizes, read_json
+    versions = load_versions(data_dir)
+    known = known_sizes(versions)
+    packages = read_json(data_dir / "packages" / "versions.json") or {"packages": {}}
+    for package in packages["packages"].values():
+        known.update({f["sha256"]: f["size"] for f in package["files"]})
+    pending = sorted((v for v, d in versions.items() if needs_sizes(d)), key=version_sort_key, reverse=True)
+    log.info("%d Linux version(s) need sizes", len(pending))
+    downloaded = failed = 0
+    for version in pending:
+        vdata = versions[version]
+        if any(h not in known for h in vdata["hashes"].values()):
+            if limit is not None and downloaded >= limit:
+                log.info("Download limit reached; run again to continue")
+                break
+            downloaded += 1
+            url = find_archive_url(version)
+            with tempfile.TemporaryDirectory(prefix=f"tor-{version}-") as tmpdir:
+                archive_path = Path(tmpdir) / "archive.tar.xz"
+                if url is None or not download_file(url, archive_path):
+                    log.error("Could not download %s for sizes", version)
+                    failed += 1
+                    continue
+                try:
+                    found = archive_sizes(archive_path)
+                except Exception as exc:
+                    log.error("Could not read %s for sizes: %s", version, exc)
+                    failed += 1
+                    continue
+            known.update(found)
+        missing = [p for p, h in vdata["hashes"].items() if h not in known]
+        if missing:
+            log.error("%s: %d recorded hash(es) not found in the archive (e.g. %s); sizes not recorded",
+                      version, len(missing), missing[0])
+            failed += 1
+            continue
+        vdata["sizes"] = {p: known[h] for p, h in vdata["hashes"].items()}
+        save_versions(data_dir, versions)
+        log.info("Recorded sizes for %s (%d files)", version, len(vdata["sizes"]))
+    return failed == 0
+
+
+PRODUCER_LOCK = ".hashgen.lock"
+EX_TEMPFAIL = 75
+
+
+def publish_v2(data_dir: Path, allow_shrink: bool) -> bool:
+    from manifest_v2 import publish
+    try:
+        publish(data_dir, allow_shrink=allow_shrink)
+    except Exception as exc:
+        log.error("v2 manifest not published (previous kept): %s", exc)
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -426,13 +516,32 @@ def main():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--data-dir", default="/data",
                         help="Directory for versions.json and manifest.rules")
-    common.add_argument("--platform", choices=("linux", "windows", "all"),
-                        default="linux", help="Platforms to process (default: linux)")
+    common.add_argument("--platform", choices=("linux", "windows", "packages", "all"),
+                        default="linux",
+                        help="Platforms to process: linux (Tor Browser), windows, packages "
+                             "(standalone tor/arti/transports), or all (default: linux)")
     common.add_argument("--max-windows-artifacts", type=int, default=None,
                         help="Maximum Windows packages attempted per run (resumable)")
+    common.add_argument("--max-packages", type=int, default=None,
+                        help="Maximum standalone packages downloaded per run (resumable)")
+    common.add_argument("--allow-manifest-shrink", action="store_true",
+                        help="Publish a v2 manifest with fewer rows than the previous one")
 
     sub.add_parser("update", parents=[common], help="Process new versions only")
     sub.add_parser("backfill", parents=[common], help="Process all historical versions")
+    sizes_parser = sub.add_parser("backfill-sizes", parents=[common],
+                                  help="Record file sizes for Linux versions hashed before v2")
+    sizes_parser.add_argument("--max-linux-versions", type=int, default=None,
+                              help="Maximum archives downloaded per run (resumable)")
+    sub.add_parser("publish-v2", parents=[common],
+                   help="Rebuild and sign manifest-v2 from saved state (e.g. after the Homebrew peer)")
+    verify_parser = sub.add_parser("verify-v2", help="Verify a signed v2 manifest")
+    verify_parser.add_argument("--manifest", required=True)
+    verify_parser.add_argument("--signature", required=True)
+    verify_parser.add_argument("--public-key", required=True,
+                               help="PEM public key, or base64 of the raw 32-byte key")
+    verify_parser.add_argument("--last-sequence", type=int, default=None,
+                               help="Reject manifests older than this sequence")
 
     test_parser = sub.add_parser("test", parents=[common], help="Process a local archive")
     test_parser.add_argument("--archive", required=True,
@@ -443,13 +552,46 @@ def main():
                             help="Windows local test bundle type")
 
     args = parser.parse_args()
-    if args.max_windows_artifacts is not None and args.max_windows_artifacts < 1:
-        parser.error("--max-windows-artifacts must be positive")
+    if args.command == "verify-v2":
+        from manifest_v2 import ManifestError, cmd_verify
+        try:
+            cmd_verify(args.manifest, args.signature, args.public_key, args.last_sequence)
+        except (ManifestError, OSError, ValueError) as exc:
+            log.error("Verification failed: %s", exc)
+            sys.exit(1)
+        return
+    for limit in ("max_windows_artifacts", "max_packages", "max_linux_versions"):
+        if getattr(args, limit, None) is not None and getattr(args, limit) < 1:
+            parser.error(f"--{limit.replace('_', '-')} must be positive")
     if args.command == "test" and args.platform == "all":
         parser.error("test requires one platform")
     data_dir = Path(args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.command == "publish-v2":
+        if not publish_v2(data_dir, args.allow_manifest_shrink):
+            sys.exit(1)
+        return
+
+    # One writer of this producer's state at a time; the Homebrew peer has its
+    # own lock and state, and manifest publication has its own lock.
+    from manifest_v2 import LockBusy, file_lock
+    try:
+        with file_lock(data_dir / PRODUCER_LOCK, timeout=0):
+            run(args, data_dir)
+    except LockBusy:
+        log.error("Another hasher run holds %s; not starting", data_dir / PRODUCER_LOCK)
+        sys.exit(EX_TEMPFAIL)
+
+
+def run(args, data_dir: Path):
+    if args.command == "backfill-sizes":
+        success = cmd_backfill_sizes(data_dir, args.max_linux_versions)
+        if not publish_v2(data_dir, args.allow_manifest_shrink) or not success:
+            sys.exit(1)
+        return
+
+    success = True
     if args.platform in ("linux", "all"):
         if args.command == "update":
             cmd_update(data_dir)
@@ -465,9 +607,17 @@ def main():
                               limit=args.max_windows_artifacts,
                               archive=Path(args.archive) if args.command == "test" else None,
                               version=getattr(args, "version", None),
-                              bundle=getattr(args, "bundle", "browser"))
-        if not success:
-            sys.exit(1)
+                              bundle=getattr(args, "bundle", "browser")) and success
+
+    if args.platform in ("packages", "all"):
+        from packages_hasher import run_packages
+        success = run_packages(data_dir, args.command, limit=args.max_packages,
+                               archive=Path(args.archive) if args.command == "test" else None,
+                               version=getattr(args, "version", None)) and success
+
+    # Every platform's state feeds one v2 manifest; publish it whatever failed.
+    if not publish_v2(data_dir, args.allow_manifest_shrink) or not success:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

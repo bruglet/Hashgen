@@ -1,0 +1,19 @@
+# Homebrew peer: `brew install`s Tor formulae and hashes the files as installed.
+# It writes only /data/homebrew/ and never receives the signing key; on success
+# it starts hashgen-manifest.service, which signs the merged manifest.
+[Unit]
+Description=Hashgen Homebrew peer: hash Tor formulae after brew install
+Wants=network-online.target
+After=network-online.target
+OnSuccess=hashgen-manifest.service
+
+[Container]
+Image=ghcr.io/bruglet/hashgen-homebrew:latest
+Pull=newer
+Volume=hashgen-data.volume:/data:z
+NoNewPrivileges=true
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3h
+SuccessExitStatus=75

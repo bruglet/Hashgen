@@ -19,6 +19,31 @@ jobs:
       - name: Verify client is absent from the server image
         run: docker run --rm --entrypoint sh hashgen:test -c 'test -z "$(find / -name HashgenClient.ps1 -print 2>/dev/null)"'
 
+  homebrew-peer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f Containerfile -t hashgen:test .
+      - run: docker build -f Containerfile.homebrew -t hashgen-homebrew:test .
+      - name: Install a real formula with brew and hash the installed files
+        run: |
+          mkdir -p "$RUNNER_TEMP/data"
+          docker run --rm -v "$RUNNER_TEMP/data:/data" hashgen-homebrew:test --data-dir /data --formula obfs4proxy
+          docker run --rm --entrypoint python -v "$RUNNER_TEMP/data:/data:ro" hashgen:test -c '
+          import json; s = json.load(open("/data/homebrew/versions.json"))["packages"]
+          files = [f for p in s.values() for f in p["files"]]
+          assert any(f["path"].endswith("/bin/obfs4proxy") for f in files), s'
+      - name: Sign the merged manifest with a throwaway key and verify it
+        run: |
+          openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/test.key"
+          openssl pkey -in "$RUNNER_TEMP/test.key" -pubout -out "$RUNNER_TEMP/data/test.pub"
+          docker run --rm -v "$RUNNER_TEMP/data:/data" -v "$RUNNER_TEMP/test.key:/run/secrets/hashgen-signing-key:ro" \
+            hashgen:test publish-v2
+          docker run --rm -v "$RUNNER_TEMP/data:/data:ro" hashgen:test verify-v2 --manifest /data/manifest-v2.txt \
+            --signature /data/manifest-v2.sig --public-key /data/test.pub
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/data/test.pub" -rawin \
+            -in "$RUNNER_TEMP/data/manifest-v2.txt" -sigfile "$RUNNER_TEMP/data/manifest-v2.sig"
+
   applocker:
     runs-on: windows-latest
     steps:

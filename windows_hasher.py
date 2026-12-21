@@ -39,6 +39,10 @@ POLICY_FILES = {
 CHECKSUMS = "sha256sums-signed-build.txt"
 SIGNING_KEY = Path(__file__).resolve().with_name("tor-browser-developers.gpg")
 SIGNING_FINGERPRINT = "EF6E286DDA85EA2A4BA7DE684E2C6E8793298290"
+# Raw SHA-256 -> Authenticode SHA-256. Identical bytes have the same digest, so
+# a file seen in another package or language variant is not parsed again.
+# Seeded from the saved state by run_windows.
+AUTHENTICODE_CACHE: dict[str, str] = {}
 
 
 class WindowsError(Exception):
@@ -119,7 +123,7 @@ def download_verified(artifact, archive):
             raise WindowsError(f"Download failed: {artifact['id']}")
         actual = sha256_file(archive)
         if actual == expected:
-            return
+            return actual
         served.append(actual)
     if served[0] != served[1]:
         raise WindowsError(f"Download did not match {CHECKSUMS} and changed between attempts: {artifact['id']}")
@@ -274,6 +278,14 @@ def hash_pe(path, relative_path):
     collection = pe_kind(path)
     if collection is None:
         return None
+    raw = sha256_file(path)
+    digest = AUTHENTICODE_CACHE.get(raw) or authenticode_sha256(path, relative_path)
+    AUTHENTICODE_CACHE[raw] = digest
+    return {"path": relative_path, "collection": collection, "size": path.stat().st_size,
+            "sha256": raw, "applocker_sha256": digest}
+
+
+def authenticode_sha256(path, relative_path):
     SignedPEFile, SignedPEFingerprinter = authenticode_classes()
     with path.open("rb") as source:
         if SignedPEFile(source).get_authenticode_omit_sections() is None:
@@ -284,16 +296,14 @@ def hash_pe(path, relative_path):
         digest = fingerprinter.hash()["sha256"].hex()
     if len(digest) != 64:
         raise WindowsError(f"Invalid Authenticode digest: {relative_path}")
-    return {"path": relative_path, "collection": collection, "size": path.stat().st_size,
-            "sha256": sha256_file(path), "applocker_sha256": digest}
+    return digest
 
 
 def process_artifact(artifact, local_archive=None):
     with tempfile.TemporaryDirectory(prefix="tor-windows-") as temporary:
         root = Path(temporary)
         archive = local_archive or root / artifact["filename"]
-        if local_archive is None:
-            download_verified(artifact, archive)
+        package_sha256 = None if local_archive else download_verified(artifact, archive)
         extracted = root / "extracted"
         extracted.mkdir()
         extract_package(archive, extracted)
@@ -311,7 +321,8 @@ def process_artifact(artifact, local_archive=None):
                     extracted_executables += record["collection"] == "Exe"
         if not extracted_executables:
             raise WindowsError(f"No PE executables extracted from {artifact['id']}")
-        return {**artifact, "processed_at": now(), "package_sha256": sha256_file(archive), "files": files}
+        return {**artifact, "processed_at": now(), "package_sha256": package_sha256 or sha256_file(archive),
+                "files": files}
 
 
 def validate_state(state):
@@ -431,6 +442,8 @@ def run_windows(data_dir, command, limit=None, archive=None, version=None, bundl
         state_path = directory / "versions.json"
         state = json.loads(state_path.read_text()) if state_path.exists() else {"schema_version": SCHEMA_VERSION, "artifacts": {}}
         validate_state(state)
+        for artifact in state["artifacts"].values():
+            AUTHENTICODE_CACHE.update((f["sha256"], f["applocker_sha256"]) for f in artifact["files"])
         if command == "test":
             if archive is None or not archive.is_file():
                 raise WindowsError(f"Local archive not found: {archive}")

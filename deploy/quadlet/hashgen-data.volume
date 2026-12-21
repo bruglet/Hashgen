@@ -1,0 +1,4 @@
+# Shared state and published manifests. Each producer writes only its own state
+# files (atomic rename); manifest publication is serialized by a flock in the volume.
+[Volume]
+VolumeName=hashgen-data

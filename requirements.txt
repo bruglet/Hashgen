@@ -1,0 +1,2 @@
+# Server: Ed25519 signing and verification of manifest-v2.txt
+cryptography==51.0.1

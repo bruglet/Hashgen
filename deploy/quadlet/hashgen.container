@@ -1,0 +1,21 @@
+# Main producer: Linux Tor Browser, Windows Tor packages, distro packages.
+# Publishes manifest.rules, the AppLocker outputs and the signed manifest-v2.
+[Unit]
+Description=Hashgen: hash Tor releases and publish manifests
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/bruglet/hashgen:latest
+Pull=newer
+Volume=hashgen-data.volume:/data:z
+# Mounted at /run/secrets/hashgen-signing-key, readable only inside this container.
+Secret=hashgen-signing-key,type=mount,mode=0400
+Exec=update --platform all --max-windows-artifacts 50 --max-packages 300
+NoNewPrivileges=true
+
+[Service]
+Type=oneshot
+TimeoutStartSec=12h
+# 75: another run holds the producer lock, so this one did nothing. Not a failure.
+SuccessExitStatus=75

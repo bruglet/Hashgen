@@ -1,0 +1,18 @@
+# Rebuild and sign manifest-v2 from all saved state. Started by the Homebrew peer
+# (OnSuccess=) or by hand. Ordered after both producers if they are queued
+# together; the flock on /data/.manifest-v2.lock makes concurrent runs safe anyway.
+[Unit]
+Description=Hashgen: rebuild and sign manifest-v2
+After=hashgen.service hashgen-homebrew.service
+
+[Container]
+Image=ghcr.io/bruglet/hashgen:latest
+Volume=hashgen-data.volume:/data:z
+Secret=hashgen-signing-key,type=mount,mode=0400
+Exec=publish-v2
+Network=none
+NoNewPrivileges=true
+
+[Service]
+Type=oneshot
+TimeoutStartSec=1h

@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import hasher
+import packages_hasher as packages
 import windows_hasher as windows
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,8 +86,12 @@ class HashgenTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         digest = hashlib.sha256(elf).hexdigest()
         state = json.loads((self.data / "versions.json").read_text())
-        self.assertEqual(set(state["16.0a4"]), {"channel", "processed_at", "hashes"})
+        # v1 fields keep their shape; v2 adds sizes keyed by the same paths.
+        self.assertEqual(set(state["16.0a4"]), {"channel", "processed_at", "hashes", "sizes"})
         self.assertEqual(state["16.0a4"]["hashes"], {"bundle/tor": digest})
+        self.assertEqual(state["16.0a4"]["sizes"], {"bundle/tor": len(elf)})
+        self.assertEqual((self.data / "manifest-v2.txt").read_text().splitlines()[-1],
+                         f"elf {len(elf)} {digest}")
         self.assertEqual((self.data / "manifest.rules").read_text().splitlines()[-1],
                          f"deny perm=execute all : sha256hash={digest}")
         self.assertFalse((self.data / "windows").exists())
@@ -350,11 +355,13 @@ class HashgenTests(unittest.TestCase):
     def test_all_finishes_linux_before_windows_failure(self):
         arguments = ["hasher.py", "update", "--platform", "all", "--data-dir", str(self.data)]
         with patch.object(sys, "argv", arguments), patch.object(hasher, "cmd_update") as linux, \
-                patch.object(windows, "run_windows", side_effect=lambda *args, **kwargs: linux.called and False):
+                patch.object(windows, "run_windows", side_effect=lambda *args, **kwargs: linux.called and False), \
+                patch.object(packages, "run_packages", return_value=True) as standalone:
             with self.assertRaises(SystemExit) as result:
                 hasher.main()
         self.assertEqual(result.exception.code, 1)
         linux.assert_called_once_with(self.data)
+        standalone.assert_called_once()
 
 
 if __name__ == "__main__":

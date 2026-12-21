@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Hashgen Homebrew peer
+
+[Timer]
+OnCalendar=*-*-* 06:00:00
+RandomizedDelaySec=45m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
